@@ -26,6 +26,11 @@ h1 { color: white; text-align: center; font-size: 22px; margin-bottom: 20px; }
 .btn-gas { background: #f5576c; }
 .btn-expense { background: #4facfe; }
 .btn-allergy { background: #43e97b; }
+.btn-gas-photo { background: #c23b52; grid-column: 1 / -1; padding: 14px 15px; }
+.photo-key-link { background: none; border: none; color: #888; font-size: 12px; text-decoration: underline; grid-column: 1 / -1; padding: 0; }
+.photo-box { max-height: 32vh; overflow: auto; margin-bottom: 12px; border-radius: 8px; background: #000; }
+.photo-box img { width: 100%; display: block; }
+.popup p.photo-note { color: #ffa502; font-size: 13px; margin-bottom: 12px; white-space: pre-line; }
 .btn.active-recording { box-shadow: 0 0 20px rgba(255,255,255,0.8); }
 .btn span { display: block; }
 .btn .icon { font-size: 48px; margin-bottom: 5px; }
@@ -108,6 +113,8 @@ h1 { color: white; text-align: center; font-size: 22px; margin-bottom: 20px; }
 <span class="icon">💉</span>
 <span class="label">Allergy</span>
 </button>
+<button class="btn btn-gas-photo" id="btnGasPhoto" onclick="startGasPhoto()">📷 Gas Receipt Photo</button>
+<button class="photo-key-link" onclick="showPhotoKeyForm()">Photo key settings</button>
 </div>
 
 <div class="recording-label hidden" id="recordingLabel">🔴 Recording: MILEAGE</div>
@@ -176,6 +183,34 @@ h1 { color: white; text-align: center; font-size: 22px; margin-bottom: 20px; }
 <div id="editFields"></div>
 <button class="btn-save" onclick="saveCorrection()">Save Changes</button>
 <button class="btn-cancel" onclick="cancelCorrection()">Cancel</button>
+</div>
+</div>
+
+<input type="file" id="gasPhotoInput" accept="image/*" class="hidden" onchange="gasPhotoChosen(this)">
+
+<div class="overlay" id="photoKeyPrompt">
+<div class="popup">
+<h2>🔑 Photo Key</h2>
+<p>Paste your Claude API key. It is stored only on this phone, and is used only to read gas receipt photos.</p>
+<div class="edit-field"><input type="password" id="photoKeyInput" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="API key"></div>
+<p class="photo-note" id="photoKeyNote"></p>
+<button class="btn-save" onclick="savePhotoKey()">Save Key</button>
+<button class="btn-cancel" onclick="removePhotoKey()">Remove Key</button>
+<button class="btn-cancel" onclick="closePhotoKeyForm()">Cancel</button>
+</div>
+</div>
+
+<div class="overlay" id="gasPhotoPrompt">
+<div class="popup">
+<h2>⛽ Check Gas Receipt</h2>
+<div class="photo-box"><img id="gasPhotoPreview" alt="Receipt photo"></div>
+<p class="photo-note" id="gasPhotoNote"></p>
+<div class="edit-field"><label>Date</label><input type="date" id="photoDate" onchange="showGasPhotoWarnings()"></div>
+<div class="edit-field"><label>Kilometres (odometer)</label><input type="number" inputmode="numeric" id="photoOdometer" oninput="showGasPhotoWarnings()"></div>
+<div class="edit-field"><label>Litres</label><input type="number" inputmode="decimal" step="any" id="photoLiters" oninput="showGasPhotoWarnings()"></div>
+<div class="edit-field"><label>Total price ($)</label><input type="number" inputmode="decimal" step="any" id="photoPrice" oninput="showGasPhotoWarnings()"></div>
+<button class="btn-save" onclick="saveGasPhoto()">Save</button>
+<button class="btn-cancel" onclick="closeGasPhoto()">Cancel</button>
 </div>
 </div>
 
@@ -962,6 +997,255 @@ function parseGas(text) {
     return;
   }
   submitData(pendingData, false);
+}
+
+// ---- Gas receipt photo ----
+// The API key is typed in on the phone and kept in its browser storage. Never put a key in this file: it is public.
+var photoModel = 'claude-sonnet-5-6';
+var lastGasOdometer = null;
+var gasPhotoUrl = null;
+var gasPhotoMessage = '';
+
+function showPhotoKeyForm() {
+  document.getElementById('photoKeyInput').value = '';
+  document.getElementById('photoKeyNote').textContent = localStorage.getItem('claudeApiKey') ? 'A key is saved. Paste a new one to replace it.' : '';
+  document.getElementById('photoKeyPrompt').classList.add('active');
+}
+
+function closePhotoKeyForm() {
+  document.getElementById('photoKeyInput').value = '';
+  document.getElementById('photoKeyPrompt').classList.remove('active');
+}
+
+function savePhotoKey() {
+  var key = document.getElementById('photoKeyInput').value.trim();
+  if (key.indexOf('sk-ant-') !== 0) {
+    document.getElementById('photoKeyNote').textContent = 'That does not look like a Claude API key. It should start with sk-ant-';
+    return;
+  }
+  localStorage.setItem('claudeApiKey', key);
+  closePhotoKeyForm();
+  updateStatus('Key saved on this phone. Tap 📷 to photograph a receipt.', false, 'success');
+}
+
+function removePhotoKey() {
+  localStorage.removeItem('claudeApiKey');
+  closePhotoKeyForm();
+  updateStatus('Photo key removed from this phone.');
+}
+
+function startGasPhoto() {
+  if (!getAccount()) {
+    updateStatus('Please sign in first.', true);
+    return;
+  }
+  if (!localStorage.getItem('claudeApiKey')) {
+    showPhotoKeyForm();
+    return;
+  }
+  document.getElementById('gasPhotoInput').click();
+}
+
+async function gasPhotoChosen(input) {
+  var file = input.files[0];
+  input.value = '';
+  if (!file) return;
+
+  document.getElementById('mainButtons').classList.add('disabled');
+  updateStatus('📷 Reading receipt... this can take up to a minute.', false, 'warning');
+  var fields = {};
+  gasPhotoMessage = '';
+  lastGasOdometer = null;
+  try {
+    // Check the last fill-up at the same time; the photo still works if that fails
+    var results = await Promise.all([
+      shrinkPhoto(file).then(readGasReceipt),
+      fetchLastGasOdometer().catch(function() { return null; })
+    ]);
+    fields = results[0];
+    lastGasOdometer = results[1];
+  } catch (error) {
+    debugLog('Photo error: ' + error.message, true);
+    gasPhotoMessage = error.message + ' You can type the numbers in.';
+  }
+  document.getElementById('mainButtons').classList.remove('disabled');
+  updateStatus('Check the receipt, then tap Save.');
+  showGasPhotoForm(file, fields);
+}
+
+// Make the photo smaller so it sends quickly and costs less
+async function shrinkPhoto(file) {
+  var url = URL.createObjectURL(file);
+  try {
+    var img = new Image();
+    await new Promise(function(resolve, reject) {
+      img.onload = resolve;
+      img.onerror = function() { reject(new Error('Could not open that photo.')); };
+      img.src = url;
+    });
+    var scale = Math.min(1, 2000 / Math.max(img.naturalWidth, img.naturalHeight));
+    var canvas = document.createElement('canvas');
+    canvas.width = Math.round(img.naturalWidth * scale);
+    canvas.height = Math.round(img.naturalHeight * scale);
+    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg', 0.85).split(',')[1];
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function readGasReceipt(base64) {
+  var numberOrNull = { anyOf: [{ type: 'number' }, { type: 'null' }] };
+  var body = {
+    model: photoModel,
+    max_tokens: 4000,
+    messages: [{ role: 'user', content: [
+      { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: base64 } },
+      { type: 'text', text: 'This is a photo of a Canadian gas station receipt. The car\'s odometer reading in kilometres is handwritten, usually at the top.\n' +
+        'Read: date of purchase as YYYY-MM-DD; odometer_km, the handwritten number; litres of fuel; total_price, the total dollars paid (not the price per litre).\n' +
+        'Today is ' + formatDate(new Date()) + '. Receipts may show the date as day/month/year or year/month/day.\n' +
+        'Use null for anything missing or that you cannot read clearly. Do not guess.' }
+    ] }],
+    output_config: { format: { type: 'json_schema', schema: {
+      type: 'object',
+      properties: {
+        date: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+        odometer_km: numberOrNull,
+        litres: numberOrNull,
+        total_price: numberOrNull
+      },
+      required: ['date', 'odometer_km', 'litres', 'total_price'],
+      additionalProperties: false
+    } } }
+  };
+
+  var controller = new AbortController();
+  var timer = setTimeout(function() { controller.abort(); }, 60000);
+  var response, result;
+  try {
+    response = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        'content-type': 'application/json',
+        'x-api-key': localStorage.getItem('claudeApiKey'),
+        'anthropic-version': '2026-10-21',
+        'anthropic-dangerous-direct-browser-access': 'true'
+      },
+      body: JSON.stringify(body)
+    });
+    result = await response.json();
+  } catch (e) {
+    throw new Error('Could not reach the photo reader. Check your internet.');
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (!response.ok) {
+    var detail = (result.error && result.error.message) || '';
+    debugLog('Photo reader: HTTP ' + response.status + ' ' + detail, true);
+    if (/credit balance/i.test(detail)) throw new Error('Your Claude API credit has run out. Add more in the Claude Console.');
+    if (response.status === 401 || response.status === 403) throw new Error('Your photo key was not accepted. Check it in Photo key settings.');
+    if (response.status === 429 || response.status >= 500) throw new Error('The photo reader is busy. Try again in a minute.');
+    throw new Error('The photo reader returned an error (' + response.status + ').');
+  }
+  var text = (result.content || []).filter(function(b) { return b.type === 'text'; }).map(function(b) { return b.text; }).join('');
+  if (result.stop_reason !== 'end_turn') throw new Error('Could not read this receipt.');
+  try {
+    return JSON.parse(text);
+  } catch (e) {
+    throw new Error('Could not read this receipt.');
+  }
+}
+
+async function fetchLastGasOdometer() {
+  var token = await getToken();
+  var path = excelFilePath.split('/').map(encodeURIComponent).join('/');
+  var response = await fetch('https://graph.microsoft.com/v1.0/me/drive/root:' + path +
+    ':/workbook/worksheets/Gas/range(address=\'B1:B500\')', { headers: { 'Authorization': 'Bearer ' + token } });
+  if (!response.ok) return null;
+  var values = (await response.json()).values || [];
+  for (var i = values.length - 1; i >= 1; i--) {
+    var km = parseInt(values[i][0]);
+    if (km > 0) return km;
+  }
+  return null;
+}
+
+function showGasPhotoForm(file, fields) {
+  gasPhotoUrl = URL.createObjectURL(file);
+  document.getElementById('gasPhotoPreview').src = gasPhotoUrl;
+  document.getElementById('photoDate').value = /^\d{4}-\d{2}-\d{2}$/.test(fields.date || '') ? fields.date : '';
+  document.getElementById('photoOdometer').value = fields.odometer_km ? Math.round(fields.odometer_km) : '';
+  document.getElementById('photoLiters').value = fields.litres || '';
+  document.getElementById('photoPrice').value = fields.total_price || '';
+  showGasPhotoWarnings();
+  document.getElementById('gasPhotoPrompt').classList.add('active');
+}
+
+function getGasPhotoValues() {
+  return {
+    type: 'gas',
+    date: document.getElementById('photoDate').value,
+    odometer: parseInt(document.getElementById('photoOdometer').value),
+    liters: parseFloat(document.getElementById('photoLiters').value),
+    price: parseFloat(document.getElementById('photoPrice').value)
+  };
+}
+
+function getMissingGasFields(data) {
+  var missing = [];
+  if (!data.date) missing.push('date');
+  if (!(data.odometer > 0)) missing.push('kilometres');
+  if (!(data.liters > 0)) missing.push('litres');
+  if (!(data.price > 0)) missing.push('price');
+  return missing;
+}
+
+function showGasPhotoWarnings() {
+  var data = getGasPhotoValues();
+  var notes = gasPhotoMessage ? [gasPhotoMessage] : [];
+  var missing = getMissingGasFields(data);
+  if (missing.length) notes.push('Please fill in: ' + missing.join(', ') + '.');
+  if (data.odometer > 0 && lastGasOdometer) {
+    var gap = data.odometer - lastGasOdometer;
+    if (gap <= 0) notes.push('⚠️ Kilometres are not higher than your last fill-up (' + lastGasOdometer + ').');
+    else if (gap > 1500) notes.push('⚠️ That is ' + gap + ' km since your last fill-up (' + lastGasOdometer + ').');
+  }
+  if (data.liters > 0 && data.price > 0 && (data.price / data.liters < 0.8 || data.price / data.liters > 3)) {
+    notes.push('⚠️ That works out to $' + (data.price / data.liters).toFixed(2) + ' a litre. Check the litres and price.');
+  }
+  if (data.date) {
+    var days = (new Date(formatDate(new Date())) - new Date(data.date)) / 86400000;
+    if (days < 0) notes.push('⚠️ That date is in the future.');
+    else if (days > 60) notes.push('⚠️ That date is more than 60 days ago.');
+  }
+  document.getElementById('gasPhotoNote').textContent = notes.join('\n');
+}
+
+function closeGasPhoto() {
+  document.getElementById('gasPhotoPrompt').classList.remove('active');
+  document.getElementById('gasPhotoPreview').removeAttribute('src');
+  if (gasPhotoUrl) URL.revokeObjectURL(gasPhotoUrl);
+  gasPhotoUrl = null;
+  updateStatus('Ready. Tap a button to start.');
+}
+
+function saveGasPhoto() {
+  var data = getGasPhotoValues();
+  if (getMissingGasFields(data).length) {
+    showGasPhotoWarnings();
+    return;
+  }
+  closeGasPhoto();
+  currentType = 'gas';
+  pendingData = data;
+  lastTranscript = '';
+  lastSavedRow = null;
+  lastSavedSheet = null;
+  submitAttempts = 0;
+  hideNextButton();
+  submitData(data, false);
 }
 
 function parseExpense(text) {
