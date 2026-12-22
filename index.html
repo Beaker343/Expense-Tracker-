@@ -300,12 +300,80 @@ var categoryKeywords = {
 var allCategories = ['Parking', 'Repairs & Maintenance', 'Auto Wash', 'Meals', 'Promotions/Gifts/Tickets', 'Office/Postage/Stationery', 'Hotels', 'Travel Fares', 'Phone/Internet', 'Other Business', 'BUH', 'CME', 'License/Membership Fees', 'NON-BUH', 'Donations', 'Special Expenses', 'FYI', 'Health', 'Corp'];
 
 // Microsoft Authentication Functions
+var graphScopes = ['Files.ReadWrite', 'User.Read'];
+// Don't send the user to Microsoft automatically twice within this time (prevents endless loops)
+var autoSignInGap = 5 * 60 * 1000;
+
+function getAccount() {
+  return msalInstance.getAllAccounts()[0] || null;
+}
+
 async function signIn() {
-  var loginRequest = {
-    scopes: ['Files.ReadWrite', 'User.Read']
-  };
+  var loginRequest = { scopes: graphScopes };
+  var account = getAccount();
+  if (account) loginRequest.loginHint = account.username;
   // Use redirect instead of popup (works better on iOS Safari)
   msalInstance.loginRedirect(loginRequest);
+}
+
+// Go to Microsoft and straight back to renew an expired sign-in.
+// Returns false if this was already tried moments ago, so the user should tap the sign-in button.
+function autoSignIn() {
+  var account = getAccount();
+  var lastTry = parseInt(localStorage.getItem('autoSignInAt') || '0');
+  if (!account || Date.now() - lastTry < autoSignInGap) {
+    showSignInButton();
+    return false;
+  }
+  localStorage.setItem('autoSignInAt', String(Date.now()));
+  updateStatus('Signing you back in...', false, 'warning');
+  msalInstance.acquireTokenRedirect({
+    scopes: graphScopes,
+    account: account,
+    loginHint: account.username
+  }).catch(function(error) {
+    debugLog('Auto sign-in error: ' + error.message, true);
+    showSignInButton();
+    updateStatus('Please tap "Sign in with Microsoft".', true);
+  });
+  return true;
+}
+
+function showSignInButton() {
+  document.getElementById('authSection').classList.remove('hidden');
+  document.getElementById('notSignedIn').classList.remove('hidden');
+  document.getElementById('signedIn').classList.add('hidden');
+}
+
+function isNetworkError(error) {
+  return !navigator.onLine || ['no_network_connectivity', 'network_error', 'post_request_failed',
+    'get_request_failed', 'endpoints_resolution_error', 'openid_config_error'].indexOf(error.errorCode) !== -1;
+}
+
+// An entry being saved when the sign-in runs out is kept here and saved after signing back in
+function keepEntryForSignIn(data, isCorrection) {
+  if (localStorage.getItem('entryAwaitingSignIn')) {
+    // One entry is already being kept, so this one joins the waiting list
+    queueOfflineEntry(data);
+    updateQueueInfo();
+    return;
+  }
+  localStorage.setItem('entryAwaitingSignIn', JSON.stringify({
+    data: data, isCorrection: isCorrection, row: lastSavedRow, sheet: lastSavedSheet
+  }));
+}
+
+async function saveKeptEntry() {
+  var kept = JSON.parse(localStorage.getItem('entryAwaitingSignIn') || 'null');
+  if (!kept) return false;
+  localStorage.removeItem('entryAwaitingSignIn');
+  lastSavedRow = kept.row;
+  lastSavedSheet = kept.sheet;
+  currentType = kept.data.type;
+  pendingData = kept.data;
+  submitAttempts = 0;
+  await submitData(kept.data, kept.isCorrection);
+  return true;
 }
 
 function signOut() {
@@ -314,25 +382,25 @@ function signOut() {
 }
 
 async function getToken() {
-  var accounts = msalInstance.getAllAccounts();
-  if (accounts.length === 0) {
+  var account = getAccount();
+  if (!account) {
     return null;
   }
 
-  var tokenRequest = {
-    scopes: ['Files.ReadWrite', 'User.Read'],
-    account: accounts[0]
-  };
-
   try {
-    var response = await msalInstance.acquireTokenSilent(tokenRequest);
+    var response = await msalInstance.acquireTokenSilent({
+      scopes: graphScopes,
+      account: account,
+      // Skip the hidden-frame renewal: iPhone browsers block it, so it only causes a long wait
+      cacheLookupPolicy: msal.CacheLookupPolicy.AccessTokenAndRefreshToken
+    });
     accessToken = response.accessToken;
+    localStorage.removeItem('autoSignInAt');
     return accessToken;
   } catch (error) {
-    if (error.name === 'InteractionRequiredAuthError') {
-      // Use redirect instead of popup
-      msalInstance.acquireTokenRedirect(tokenRequest);
-      return null;
+    debugLog('Sign-in renewal failed: ' + (error.errorCode || error.message), true);
+    if (!isNetworkError(error)) {
+      error.needsSignIn = true;
     }
     throw error;
   }
@@ -444,6 +512,11 @@ window.onload = async function() {
     try {
       await getToken();
       updateAuthUI();
+      // Finish saving an entry that was interrupted by signing in
+      if (await saveKeptEntry()) {
+        updateQueueInfo();
+        return;
+      }
       // Refresh lastOdometer from actual sheet data
       var actualOdo = await fetchLastOdometerFromSheet();
       if (actualOdo !== null) {
@@ -453,7 +526,11 @@ window.onload = async function() {
       updateStatus('Ready. Tap a button to start.');
     } catch (e) {
       updateAuthUI();
-      updateStatus('Sign in to start tracking expenses.');
+      if (!e.needsSignIn) {
+        updateStatus('Could not reach Microsoft. New entries will be kept on this phone.', false, 'warning');
+      } else if (!autoSignIn()) {
+        updateStatus('Sign in to start tracking expenses.');
+      }
     }
   } else {
     updateAuthUI();
@@ -1290,6 +1367,14 @@ async function submitData(data, isCorrection) {
   } catch (error) {
     console.error('Submit error:', error);
 
+    if (error.needsSignIn) {
+      keepEntryForSignIn(data, isCorrection);
+      if (!autoSignIn()) {
+        updateStatus('Your entry is kept. Tap "Sign in with Microsoft" to save it.', false, 'warning');
+      }
+      return;
+    }
+
     if (submitAttempts < maxRetries) {
       setTimeout(function() {
         submitData(data, isCorrection);
@@ -1318,6 +1403,20 @@ async function syncOfflineQueue() {
 
   if (!navigator.onLine) {
     updateStatus('Cannot sync - no internet connection.', true);
+    return;
+  }
+
+  // Renew the sign-in before touching the waiting entries
+  try {
+    await getToken();
+  } catch (error) {
+    if (error.needsSignIn) {
+      if (!autoSignIn()) {
+        updateStatus('Tap "Sign in with Microsoft", then sync again.', true);
+      }
+    } else {
+      updateStatus('Cannot sync - could not reach Microsoft.', true);
+    }
     return;
   }
 
@@ -1568,6 +1667,11 @@ async function executeDelete() {
 
   } catch (error) {
     console.error('Delete error:', error);
+    if (error.needsSignIn) {
+      showSignInButton();
+      updateStatus('Not deleted. Sign in again, then remove row ' + lastSavedRow + ' in Excel.', true);
+      return;
+    }
     updateStatus('Delete failed: ' + error.message, true);
   }
 }
